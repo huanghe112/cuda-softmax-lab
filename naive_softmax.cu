@@ -20,6 +20,8 @@
 
 // ---------- kernel: 朴素行级 softmax ----------
 // x: [rows, cols],行优先。每个 block 处理一行。
+// 每个线程跨步(stride)处理整行:tid, tid+blockDim, tid+2*blockDim ... 直到行尾。
+// 这样支持任意 cols(不再受 ELEMS_PER_THREAD 固定展开限制)。
 __global__ void naive_softmax_kernel(const float* __restrict__ x,
                                      float* __restrict__ y,
                                      int cols) {
@@ -27,70 +29,55 @@ __global__ void naive_softmax_kernel(const float* __restrict__ x,
     const float* xrow = x + (long)row * cols;
     float* yrow = y + (long)row * cols;
 
-    // 每个线程读自己负责的若干元素到寄存器,同时求局部 max
     int tid = threadIdx.x;
-    int blockDimX = blockDim.x;
+    int stride = blockDim.x;
 
-    float local[ELEMS_PER_THREAD];
+    // ---- 第 1 遍:跨步遍历整行,求局部 max ----
     float local_max = -INFINITY;
-
-    #pragma unroll
-    for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
-        int idx = tid + i * blockDimX;
-        float v = (idx < cols) ? xrow[idx] : -INFINITY;
-        local[i] = v;
-        local_max = fmaxf(local_max, v);
+    for (int idx = tid; idx < cols; idx += stride) {
+        local_max = fmaxf(local_max, xrow[idx]);
     }
 
     // ---- block 内 reduce 求 max(shared memory + 树形归约)----
     __shared__ float smem[MAX_BLOCK_THREADS];
     smem[tid] = local_max;
     __syncthreads();
-    for (int s = blockDimX / 2; s > 0; s >>= 1) {
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) smem[tid] = fmaxf(smem[tid], smem[tid + s]);
         __syncthreads();
     }
     float row_max = smem[0];
     __syncthreads();
 
-    // 减 max、exp、求局部 sum
+    // ---- 第 2 遍:减 max、exp、求局部 sum ----
     float local_sum = 0.f;
-    #pragma unroll
-    for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
-        int idx = tid + i * blockDimX;
-        if (idx < cols) {
-            float e = expf(local[i] - row_max);
-            local[i] = e;
-            local_sum += e;
-        }
+    for (int idx = tid; idx < cols; idx += stride) {
+        float e = expf(xrow[idx] - row_max);
+        yrow[idx] = e;       // 先把 exp(x-max) 写回去,第 3 遍再除 sum
+        local_sum += e;
     }
 
     // ---- block 内 reduce 求 sum ----
     smem[tid] = local_sum;
     __syncthreads();
-    for (int s = blockDimX / 2; s > 0; s >>= 1) {
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) smem[tid] += smem[tid + s];
         __syncthreads();
     }
     float row_sum = smem[0];
     __syncthreads();
 
-    // 写回 = 局部 exp / sum
+    // ---- 第 3 遍:除以 sum ----
     float inv = 1.f / row_sum;
-    #pragma unroll
-    for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
-        int idx = tid + i * blockDimX;
-        if (idx < cols) yrow[idx] = local[i] * inv;
+    for (int idx = tid; idx < cols; idx += stride) {
+        yrow[idx] *= inv;
     }
 }
 
 // ---------- host 包装:供 bench.py 通过 ctypes 调用 ----------
 extern "C" void naive_softmax_cu(const float* x, float* y, int rows, int cols) {
-    // 每个线程管 ELEMS_PER_THREAD 个元素,线程数 = ceil(cols / ELEMS_PER_THREAD)
-    int threads = (cols + ELEMS_PER_THREAD - 1) / ELEMS_PER_THREAD;
-    if (threads > MAX_BLOCK_THREADS) threads = MAX_BLOCK_THREADS;
-    // 向下取整到 32 的倍数(warp 对齐),但至少 32
-    threads = std::max(32, (threads / 32) * 32);
+    // 固定 256 线程/block;kernel 内跨步循环覆盖整行,支持任意 cols。
+    int threads = 256;
     int blocks = rows;
     naive_softmax_kernel<<<blocks, threads>>>(x, y, cols);
 }

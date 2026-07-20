@@ -74,20 +74,16 @@ __global__ void online_softmax_tiled_kernel(const float* __restrict__ x,
     int tid = threadIdx.x;
     int bd = blockDim.x;
 
-    // 每个线程对自己负责的 TILE 个元素做局部 online
+    // 每个线程跨步遍历整行,做局部 online(同时算局部 max 和 sum)。
+    // 支持任意 cols(不再受 TILE 固定展开限制)。
     float local_max = -INFINITY;
     float local_sum = 0.f;
-    float local[TILE];
-    #pragma unroll
-    for (int i = 0; i < TILE; ++i) {
-        int idx = tid + i * bd;
-        if (idx < cols) {
-            float xi = xrow[idx];
-            float new_max = fmaxf(local_max, xi);
-            local_sum = local_sum * expf(local_max - new_max) + expf(xi - new_max);
-            local_max = new_max;
-            local[i] = xi;  // 缓存,省第二遍访存
-        }
+    for (int idx = tid; idx < cols; idx += bd) {
+        float xi = xrow[idx];
+        float new_max = fmaxf(local_max, xi);
+        // 关键:旧 sum 基于 local_max,新 max 变了要 rescale
+        local_sum = local_sum * expf(local_max - new_max) + expf(xi - new_max);
+        local_max = new_max;
     }
 
     // block 内 reduce:合并所有线程的 (max, sum),用两个 shared memory 数组
@@ -111,20 +107,17 @@ __global__ void online_softmax_tiled_kernel(const float* __restrict__ x,
     float row_sum = smem_sum[0];
     __syncthreads();
 
-    // 写回:用缓存的 local 值 + 全局 max/sum(无需第二遍读 x)
+    // 写回:跨步遍历整行,用全局 max/sum 重算(需重读 x,因跨步后无法缓存整行)
     float inv = 1.f / row_sum;
-    #pragma unroll
-    for (int i = 0; i < TILE; ++i) {
-        int idx = tid + i * bd;
-        if (idx < cols) yrow[idx] = expf(local[i] - row_max) * inv;
+    for (int idx = tid; idx < cols; idx += bd) {
+        yrow[idx] = expf(xrow[idx] - row_max) * inv;
     }
 }
 
 // ---------- host 包装 ----------
 extern "C" void online_softmax_cu(const float* x, float* y, int rows, int cols) {
-    int threads = (cols + TILE - 1) / TILE;
-    if (threads > 1024) threads = 1024;
-    threads = std::max(32, (threads / 32) * 32);
+    // 固定 256 线程/block;kernel 内跨步循环覆盖整行,支持任意 cols。
+    int threads = 256;
     online_softmax_tiled_kernel<<<rows, threads>>>(x, y, cols);
 }
 
